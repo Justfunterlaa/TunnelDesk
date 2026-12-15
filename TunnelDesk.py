@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import webbrowser
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,6 +26,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 APP_NAME = "TunnelDesk"
 CONFIG_FILE = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME / "settings.json"
+CRASH_LOG_FILE = CONFIG_FILE.parent / "crash.log"
 NO_PROXY_VALUE = "localhost,127.0.0.1,::1"
 COMMON_PROXY_PORTS = (7890, 7897, 7891, 7892, 10808, 10809, 1080)
 BACKUP_PORT_TRIES = 5
@@ -3040,11 +3042,51 @@ class TunnelDesk:
             self.tray.stop()
 
 
+def _record_crash(exc_type, exc_value, exc_tb, *, show_dialog: bool = True) -> None:
+    if isinstance(exc_value, (KeyboardInterrupt, SystemExit)) or (
+        isinstance(exc_type, type) and issubclass(exc_type, (KeyboardInterrupt, SystemExit))
+    ):
+        return
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    detail = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    entry = f"[{stamp}]\n{detail}\n"
+    try:
+        CRASH_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with CRASH_LOG_FILE.open("a", encoding="utf-8", errors="replace") as fp:
+            fp.write(entry)
+    except OSError:
+        pass
+    if show_dialog and os.name == "nt":
+        summary = f"{getattr(exc_type, '__name__', 'Error')}: {exc_value}".strip()
+        if len(summary) > 300:
+            summary = summary[:297] + "..."
+        msg = f"TunnelDesk 发生未处理异常：\n\n{summary}\n\n详细堆栈已写入：\n{CRASH_LOG_FILE}"
+        try:
+            ctypes.windll.user32.MessageBoxW(0, msg, "TunnelDesk 异常", 0x10)
+        except Exception:
+            pass
+
+
 def main() -> None:
-    enable_dpi_awareness()
-    root = tk.Tk()
-    TunnelDesk(root)
-    root.mainloop()
+    def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        _record_crash(exc_type, exc_value, exc_tb, show_dialog=True)
+
+    def _thread_hook(args: threading.ExceptHookArgs) -> None:
+        _record_crash(args.exc_type, args.exc_value, args.exc_traceback, show_dialog=False)
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
+    try:
+        enable_dpi_awareness()
+        root = tk.Tk()
+        root.report_callback_exception = lambda et, ev, tb: _record_crash(
+            et, ev, tb, show_dialog=True
+        )
+        TunnelDesk(root)
+        root.mainloop()
+    except Exception:
+        _record_crash(*sys.exc_info(), show_dialog=True)
+        raise
 
 
 if __name__ == "__main__":
