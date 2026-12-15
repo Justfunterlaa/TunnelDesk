@@ -1388,10 +1388,10 @@ class TunnelDesk:
         tk.Frame(self.root, height=1, bg=LINE).pack(fill="x")
 
         # ---- Top Sponsor / Announcement Banner ----
-        banner = tk.Frame(self.root, bg="#F8FAFC", padx=self._dp(24), pady=self._dp(7))
-        banner.pack(fill="x")
+        self.promo_banner = tk.Frame(self.root, bg="#F8FAFC", padx=self._dp(24), pady=self._dp(7))
+        self.promo_banner.pack(fill="x")
         tk.Label(
-            banner,
+            self.promo_banner,
             text="赞助 · 推荐",
             bg="#E2E8F0",
             fg="#334155",
@@ -1403,14 +1403,14 @@ class TunnelDesk:
         for idx, (title, display, url) in enumerate(PROMO_LINKS):
             if idx > 0:
                 tk.Label(
-                    banner,
+                    self.promo_banner,
                     text="|",
                     bg="#F8FAFC",
                     fg="#CBD5E1",
                     font=(FONT, self._fs(12)),
                     bd=0,
                 ).pack(side="left", padx=self._dp(14))
-            item = tk.Frame(banner, bg="#F8FAFC", cursor="hand2")
+            item = tk.Frame(self.promo_banner, bg="#F8FAFC", cursor="hand2")
             item.pack(side="left")
             title_lbl = tk.Label(
                 item,
@@ -1446,7 +1446,22 @@ class TunnelDesk:
                         fg="#2563EB", font=(MONO, self._fs(12), "bold")
                     ),
                 )
-        tk.Frame(self.root, height=1, bg=LINE).pack(fill="x")
+        close_lbl = tk.Label(
+            self.promo_banner,
+            text="×",
+            bg="#F8FAFC",
+            fg="#94A3B8",
+            font=(FONT, self._fs(14)),
+            cursor="hand2",
+            padx=self._dp(4),
+            bd=0,
+        )
+        close_lbl.pack(side="right")
+        close_lbl.bind("<Button-1>", lambda _e: self._dismiss_promo_banner())
+        close_lbl.bind("<Enter>", lambda _e: close_lbl.configure(fg=INK, bg="#E2E8F0"))
+        close_lbl.bind("<Leave>", lambda _e: close_lbl.configure(fg="#94A3B8", bg="#F8FAFC"))
+        self.promo_divider = tk.Frame(self.root, height=1, bg=LINE)
+        self.promo_divider.pack(fill="x")
 
         # ---- Main body ----
         body = tk.Frame(self.root, bg=BG)
@@ -1708,6 +1723,12 @@ class TunnelDesk:
             webbrowser.open(url)
         except Exception as exc:
             self._log(f"无法打开链接 {url}：{exc}", "warn")
+
+    def _dismiss_promo_banner(self) -> None:
+        if getattr(self, "promo_banner", None) is not None:
+            self.promo_banner.pack_forget()
+        if getattr(self, "promo_divider", None) is not None:
+            self.promo_divider.pack_forget()
 
     # ---- Profiles & Settings ----
 
