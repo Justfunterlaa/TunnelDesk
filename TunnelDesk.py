@@ -1102,7 +1102,8 @@ class TunnelDesk:
         self.resolve_id = 0
         self.resolve_timer: str | None = None
         self.flash_timer: str | None = None
-        self._redraw_timer: str | None = None
+        self._redraw_timers: list[str] = []
+        self._bg_brush: int = 0
         self.ssh_hosts: list[str] = []
         self.profiles: dict[str, dict[str, object]] = {}
         self.active_profile_name = DEFAULT_PROFILE_NAME
@@ -1135,6 +1136,7 @@ class TunnelDesk:
         self._build_ui()
         self._refresh_ssh_hosts()
         self._update_command_preview()
+        self._install_win32_bg_brush()
         self._schedule_ssh_resolve(delay=150)
 
         for name in ("remote_port", "proxy_type"):
@@ -3080,42 +3082,75 @@ class TunnelDesk:
             self.root.withdraw()
             self._sync_tray()
 
-    def _on_map(self, event: tk.Event) -> None:
-        if event.widget is not self.root or self.quitting:
-            return
-        if self._redraw_timer:
-            try:
-                self.root.after_cancel(self._redraw_timer)
-            except tk.TclError:
-                pass
-        self._redraw_timer = self.root.after(40, self._force_redraw)
-
-    def _force_redraw(self) -> None:
-        self._redraw_timer = None
-        if self.quitting or self.hidden_to_tray:
-            return
-        try:
-            self.root.update_idletasks()
-        except tk.TclError:
-            return
+    def _install_win32_bg_brush(self) -> None:
         if os.name != "nt":
             return
         try:
+            self.root.update_idletasks()
             user32 = ctypes.WinDLL("user32")
+            gdi32 = ctypes.WinDLL("gdi32")
+            gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+            gdi32.CreateSolidBrush.restype = ctypes.c_ssize_t
             user32.GetParent.argtypes = [wintypes.HWND]
             user32.GetParent.restype = wintypes.HWND
-            user32.RedrawWindow.argtypes = [
-                wintypes.HWND, wintypes.LPVOID, wintypes.HANDLE, wintypes.UINT
-            ]
-            user32.RedrawWindow.restype = wintypes.BOOL
+            set_class_long = getattr(user32, "SetClassLongPtrW", user32.SetClassLongW)
+            set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_class_long.restype = ctypes.c_ssize_t
+
+            # Match BG (#F4F5F7 -> BGR 0x00F7F5F4) so DWM restore frames never flash black.
+            brush = gdi32.CreateSolidBrush(0x00F7F5F4)
+            if not brush:
+                return
+            self._bg_brush = int(brush)
             inner = self.root.winfo_id()
             outer = user32.GetParent(inner)
-            flags = 0x0585  # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME
             if outer:
-                user32.RedrawWindow(outer, None, None, flags)
+                set_class_long(outer, -10, self._bg_brush)
             if inner and inner != outer:
-                user32.RedrawWindow(inner, None, None, flags)
+                set_class_long(inner, -10, self._bg_brush)
         except Exception:
+            pass
+
+    def _schedule_redraw_burst(self) -> None:
+        for tid in self._redraw_timers:
+            try:
+                self.root.after_cancel(tid)
+            except tk.TclError:
+                pass
+        self._redraw_timers.clear()
+        self._force_redraw()
+        for delay in (16, 220):
+            self._redraw_timers.append(self.root.after(delay, self._force_redraw))
+
+    def _on_map(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self.quitting:
+            return
+        self._schedule_redraw_burst()
+
+    def _force_redraw(self) -> None:
+        if self.quitting or self.hidden_to_tray:
+            return
+        if os.name == "nt":
+            try:
+                user32 = ctypes.WinDLL("user32")
+                user32.GetParent.argtypes = [wintypes.HWND]
+                user32.GetParent.restype = wintypes.HWND
+                user32.RedrawWindow.argtypes = [
+                    wintypes.HWND, wintypes.LPVOID, wintypes.HANDLE, wintypes.UINT
+                ]
+                user32.RedrawWindow.restype = wintypes.BOOL
+                inner = self.root.winfo_id()
+                outer = user32.GetParent(inner)
+                flags = 0x0085  # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
+                if outer:
+                    user32.RedrawWindow(outer, None, None, flags)
+                if inner and inner != outer:
+                    user32.RedrawWindow(inner, None, None, flags)
+            except Exception:
+                pass
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
             pass
 
     def _raise_and_redraw(self) -> None:
@@ -3145,7 +3180,7 @@ class TunnelDesk:
         except tk.TclError:
             pass
         self.root.lift()
-        self._force_redraw()
+        self._schedule_redraw_burst()
         self.root.after(60, self._raise_and_redraw)
         self.root.focus_force()
 
