@@ -28,6 +28,7 @@ NO_PROXY_VALUE = "localhost,127.0.0.1,::1"
 COMMON_PROXY_PORTS = (7890, 7897, 7891, 7892, 10808, 10809, 1080)
 BACKUP_PORT_TRIES = 5
 ZOMBIE_RETRY_LIMIT = 5
+AUTO_RELEASE_LIMIT = 2
 
 BG = "#F4F5F7"
 PANEL = "#FFFFFF"
@@ -1057,6 +1058,8 @@ class TunnelDesk:
         self.stop_started = 0.0
         self.ever_connected = False
         self.zombie_retries = 0
+        self.auto_release_count = 0
+        self.auto_releasing = False
         self.dns_failures = 0
         self.timeout_triggered = False
         self.tcp_connected = False
@@ -1925,6 +1928,7 @@ class TunnelDesk:
         can_release = (
             1 <= preferred <= 65535
             and not self.releasing_port
+            and not self.auto_releasing
             and (not self.session or (self.active is not None and self.active.remote_port != preferred))
         )
         self.release_port_button.configure(
@@ -2075,6 +2079,8 @@ class TunnelDesk:
         self.last_port = None
         self.ever_connected = False
         self.zombie_retries = 0
+        self.auto_release_count = 0
+        self.auto_releasing = False
         self.dns_failures = 0
         self.port_tried.clear()
         self.retry_count = 0
@@ -2167,6 +2173,8 @@ class TunnelDesk:
                     self._ssh_line(str(value))
                 elif kind == "exit":
                     self._process_exited(int(str(value)))
+                elif kind == "auto_port_release" and not self.stopping:
+                    self._handle_auto_port_release(value)
         self.root.after(80, self._drain_events)
 
     def _ssh_line(self, line: str) -> None:
@@ -2199,6 +2207,7 @@ class TunnelDesk:
                 self.active = self.attempt
                 self.ever_connected = True
                 self.zombie_retries = 0
+                self.auto_release_count = 0
                 self.dns_failures = 0
                 self.connected_at = time.monotonic()
                 self._set_status(f"已连接 · {port}", "connected")
@@ -2321,28 +2330,153 @@ class TunnelDesk:
             self._finish("配置冲突", "error")
             return
         if self.forward_failed:
+            target_port = self.attempt.remote_port
+            is_primary_or_last = (
+                target_port == self.session.remote_port
+                or (self.ever_connected and self.last_port == target_port)
+            )
+            if is_primary_or_last and self.auto_release_count < AUTO_RELEASE_LIMIT and not self.auto_releasing:
+                self._begin_auto_port_release(self.attempt)
+                return
             # If tunnel was previously active, remote sshd may still hold the old port transiently.
-            if self.ever_connected and self.last_port == self.attempt.remote_port and self.zombie_retries < ZOMBIE_RETRY_LIMIT:
+            if self.ever_connected and self.last_port == target_port and self.zombie_retries < ZOMBIE_RETRY_LIMIT:
                 self.zombie_retries += 1
                 self._schedule_reconnect(
                     code,
-                    f"端口 {self.attempt.remote_port} 可能仍被断线残余连接占用（第 {self.zombie_retries}/{ZOMBIE_RETRY_LIMIT} 次等待释放）",
+                    f"端口 {target_port} 可能仍被断线残余连接占用（第 {self.zombie_retries}/{ZOMBIE_RETRY_LIMIT} 次等待释放）",
                 )
                 return
-            next_port = self._next_backup_port(self.session.remote_port)
-            if next_port is not None:
-                self.zombie_retries = 0
-                self._log(f"尝试备用服务器端口 {next_port}。", "warn")
-                self._start_attempt(replace(self.session, remote_port=next_port))
-                return
-            self._log(
-                f"服务器端口 {self.attempt.remote_port} 未能建立转发：可点「释放占用」清理残留连接，或勾选顺延端口 / 检查服务器 AllowTcpForwarding。",
-                "err",
-            )
-            self._finish("转发失败", "error")
+            self._fallback_or_fail_forward(target_port)
             return
         reason = self.connect_error if (self.connect_error and not self.timeout_triggered) else ""
         self._schedule_reconnect(code, reason)
+
+    def _fallback_or_fail_forward(self, port: int, *, occupied_by_other: bool = False) -> None:
+        if not self.session:
+            return
+        next_port = self._next_backup_port(self.session.remote_port)
+        if next_port is not None:
+            self.zombie_retries = 0
+            self.auto_release_count = 0
+            self._log(f"尝试备用服务器端口 {next_port}。", "warn")
+            self._start_attempt(replace(self.session, remote_port=next_port))
+            return
+        if occupied_by_other:
+            self._log(
+                f"服务器端口 {port} 被非 sshd 进程占用，请点「释放占用」手动确认，或勾选顺延端口。",
+                "err",
+            )
+            self._finish("端口被占用", "error")
+        else:
+            self._log(
+                f"服务器端口 {port} 未能建立转发：可点「释放占用」清理残留连接，或勾选顺延端口 / 检查服务器 AllowTcpForwarding。",
+                "err",
+            )
+            self._finish("转发失败", "error")
+
+    def _begin_auto_port_release(self, attempt: TunnelConfig) -> None:
+        self.auto_release_count += 1
+        self.auto_releasing = True
+        port = attempt.remote_port
+        self._set_status(f"清理占用 · {port}", "connecting")
+        self.tunnel_health.set("正在清理端口占用")
+        self.tunnel_health_label.configure(fg=WARN)
+        self.connect_button.configure(text="停止重连", style="Danger.TButton")
+        self._update_command_preview()
+        self._log(
+            f"端口 {port} 被占用，自动清理本机/服务器残留 SSH 连接（第 {self.auto_release_count}/{AUTO_RELEASE_LIMIT} 次）…",
+            "warn",
+        )
+        threading.Thread(
+            target=self._auto_release_worker,
+            args=(self.generation, self.ssh_path, attempt),
+            daemon=True,
+        ).start()
+
+    def _auto_release_worker(self, generation: int, ssh: str, attempt: TunnelConfig) -> None:
+        port = attempt.remote_port
+        local_killed = release_local_ssh_port(port, exclude_pid=None)
+        if local_killed:
+            time.sleep(0.6)
+        remote = release_remote_port(
+            ssh, attempt.host, attempt.user, attempt.ssh_port, port, kill_all=False
+        )
+        self.events.put(
+            (
+                generation,
+                "auto_port_release",
+                {"attempt": attempt, "local_killed": local_killed, "remote": remote},
+            )
+        )
+
+    def _handle_auto_port_release(self, payload: object) -> None:
+        self.auto_releasing = False
+        self._update_command_preview()
+        if self.stopping or not self.session or not isinstance(payload, dict):
+            return
+        attempt = payload.get("attempt")
+        if not isinstance(attempt, TunnelConfig):
+            return
+        port = attempt.remote_port
+        local_killed = payload.get("local_killed") or []
+        remote = payload.get("remote")
+        if not isinstance(remote, dict):
+            remote = {}
+
+        if local_killed:
+            pids = ", ".join(str(pid) for pid, _ in local_killed)
+            self._log(f"已自动结束本机残留 ssh.exe（PID：{pids}）。", "ok")
+
+        remote_killed = remote.get("killed") or []
+        if remote_killed:
+            pids = ", ".join(str(pid) for pid, _ in remote_killed)
+            self._log(f"已自动清理服务器僵尸 sshd（PID：{pids}）。", "ok")
+
+        if remote.get("error"):
+            self._log(f"自动清理远程端口 {port} 失败：{remote['error']}", "warn")
+            if local_killed:
+                self._schedule_reconnect(255, f"已清理本机残留进程，重试端口 {port}")
+                return
+            if self.ever_connected and self.last_port == port and self.zombie_retries < ZOMBIE_RETRY_LIMIT:
+                self.zombie_retries += 1
+                self._schedule_reconnect(
+                    255,
+                    f"端口 {port} 可能仍被断线残余连接占用（第 {self.zombie_retries}/{ZOMBIE_RETRY_LIMIT} 次等待释放）",
+                )
+                return
+            self._fallback_or_fail_forward(port)
+            return
+
+        non_sshd = remote.get("non_sshd") or []
+        still_listening = bool(remote.get("still_listening"))
+        if non_sshd:
+            desc = ", ".join(f"{pid} ({cmd})" for pid, cmd in non_sshd[:3])
+            self._log(
+                f"服务器端口 {port} 被非 sshd 进程占用：{desc}；为安全起见未自动结束。",
+                "warn",
+            )
+            self._fallback_or_fail_forward(port, occupied_by_other=True)
+            return
+
+        if not still_listening:
+            if local_killed or remote_killed:
+                self._log(f"端口 {port} 残留占用已清除，立即重连…", "ok")
+                self._start_attempt(attempt)
+            elif self.auto_release_count < AUTO_RELEASE_LIMIT:
+                self._log(f"端口 {port} 当前已空闲，立即重试连接…", "ok")
+                self._start_attempt(attempt)
+            else:
+                self._log(
+                    f"端口 {port} 未检测到占用但转发仍失败，可能是服务器禁用了 AllowTcpForwarding。",
+                    "warn",
+                )
+                self._fallback_or_fail_forward(port)
+            return
+
+        if self.auto_release_count < AUTO_RELEASE_LIMIT:
+            self._schedule_reconnect(255, f"端口 {port} 仍处于占用状态")
+        else:
+            self._fallback_or_fail_forward(port)
 
     def _tick(self) -> None:
         now = time.monotonic()
@@ -2497,6 +2631,8 @@ class TunnelDesk:
         self.process = None
         self.retry_at = 0.0
         self.stopping = False
+        self.auto_release_count = 0
+        self.auto_releasing = False
         self.tunnel_health.set("SSH 未连接")
         self.tunnel_health_label.configure(fg=MUTED)
         self._set_status(status, state)
