@@ -25,6 +25,8 @@ from tkinter import messagebox, simpledialog, ttk
 
 
 APP_NAME = "TunnelDesk"
+SINGLE_INSTANCE_MUTEX = "Local\\TunnelDesk_SingleInstance_Mutex"
+SHOW_WINDOW_MSG_NAME = "TunnelDesk_ShowExistingWindow_Msg"
 CONFIG_FILE = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME / "settings.json"
 CRASH_LOG_FILE = CONFIG_FILE.parent / "crash.log"
 NO_PROXY_VALUE = "localhost,127.0.0.1,::1"
@@ -756,6 +758,7 @@ class WindowsTray:
         self._icons: dict[str, int] = {}
         self._wndproc_ref = None
         self._taskbar_msg = 0
+        self._show_msg = 0
         self._class_name = f"TunnelDeskTray_{os.getpid()}_{id(self)}"
         if os.name == "nt":
             self._start()
@@ -892,6 +895,7 @@ class WindowsTray:
                     self._icons[key] = hicon
 
             self._taskbar_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+            self._show_msg = user32.RegisterWindowMessageW(SHOW_WINDOW_MSG_NAME)
             hinst = kernel32.GetModuleHandleW(None)
 
             def apply_icon(hwnd: int, action: int) -> bool:
@@ -967,6 +971,9 @@ class WindowsTray:
                     return 0
                 if self._taskbar_msg and msg == self._taskbar_msg:
                     apply_icon(hwnd, self.NIM_ADD)
+                    return 0
+                if self._show_msg and msg == self._show_msg:
+                    self._on_action("show")
                     return 0
                 if msg == self.WM_CLOSE:
                     nid = NOTIFYICONDATAW()
@@ -2992,6 +2999,11 @@ class TunnelDesk:
         except tk.TclError:
             pass
         self.root.lift()
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
         self.root.focus_force()
 
     def _handle_tray_action(self, action: str) -> None:
@@ -3088,6 +3100,57 @@ def _record_crash(exc_type, exc_value, exc_tb, *, show_dialog: bool = True) -> N
             pass
 
 
+def acquire_single_instance() -> int | None:
+    """Ensure only one TunnelDesk instance runs; raise existing window if already open."""
+    if os.name != "nt":
+        return 1
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+    err = ctypes.get_last_error()
+    if handle and err == 183:
+        kernel32.CloseHandle(handle)
+        try:
+            user32 = ctypes.WinDLL("user32")
+            user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            user32.RegisterWindowMessageW.restype = wintypes.UINT
+            user32.PostMessageW.argtypes = [
+                wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t
+            ]
+            user32.PostMessageW.restype = wintypes.BOOL
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            msg = user32.RegisterWindowMessageW(SHOW_WINDOW_MSG_NAME)
+            if msg:
+                user32.PostMessageW(0xFFFF, msg, 0, 0)
+            hwnd = user32.FindWindowW(None, "TunnelDesk  ·  SSH 反向隧道")
+            if hwnd:
+                user32.ShowWindow(hwnd, 9)
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        return None
+    return int(handle) if handle else 1
+
+
+def release_single_instance(handle: int | None) -> None:
+    if os.name == "nt" and handle and handle != 1:
+        try:
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+        except Exception:
+            pass
+
+
 def main() -> None:
     def _sys_hook(exc_type, exc_value, exc_tb) -> None:
         _record_crash(exc_type, exc_value, exc_tb, show_dialog=True)
@@ -3097,6 +3160,9 @@ def main() -> None:
 
     sys.excepthook = _sys_hook
     threading.excepthook = _thread_hook
+    instance_handle = acquire_single_instance()
+    if instance_handle is None:
+        return
     try:
         enable_dpi_awareness()
         root = tk.Tk()
@@ -3108,6 +3174,8 @@ def main() -> None:
     except Exception:
         _record_crash(*sys.exc_info(), show_dialog=True)
         raise
+    finally:
+        release_single_instance(instance_handle)
 
 
 if __name__ == "__main__":
