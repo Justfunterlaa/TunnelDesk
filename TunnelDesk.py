@@ -388,6 +388,7 @@ def release_remote_port(
     remote_port: int,
     *,
     kill_all: bool = False,
+    connect_timeout: int = 10,
 ) -> dict[str, object]:
     """Inspect and clean remote listener processes on `remote_port` over SSH."""
     destination = host.strip("[]")
@@ -396,7 +397,7 @@ def release_remote_port(
         ssh_path,
         "-T",
         "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10",
+        "-o", f"ConnectTimeout={connect_timeout}",
         "-o", "ConnectionAttempts=1",
         "-o", "ClearAllForwardings=yes",
         "-o", "ControlMaster=no",
@@ -415,7 +416,7 @@ def release_remote_port(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
+            timeout=connect_timeout + 5,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
@@ -1058,6 +1059,7 @@ class TunnelDesk:
         root.configure(bg=BG)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Destroy>", self._on_destroy)
+        root.bind("<Map>", self._on_map)
 
         self.events: queue.Queue[tuple[int, str, object]] = queue.Queue()
         self.process: subprocess.Popen[str] | None = None
@@ -1100,6 +1102,7 @@ class TunnelDesk:
         self.resolve_id = 0
         self.resolve_timer: str | None = None
         self.flash_timer: str | None = None
+        self._redraw_timer: str | None = None
         self.ssh_hosts: list[str] = []
         self.profiles: dict[str, dict[str, object]] = {}
         self.active_profile_name = DEFAULT_PROFILE_NAME
@@ -2193,6 +2196,90 @@ class TunnelDesk:
                 f"警告：本机 Clash {config.clash_host}:{config.clash_port} 当前未响应，隧道建立后需启动 Clash 才能代理上网。",
                 "warn",
             )
+        self._begin_pre_connect_release(config)
+
+    def _begin_pre_connect_release(self, config: TunnelConfig) -> None:
+        self.generation += 1
+        self.attempt = config
+        self.auto_releasing = True
+        port = config.remote_port
+        self._set_status(f"预清理 · {port}", "connecting")
+        self.tunnel_health.set("正在预清理端口占用")
+        self.tunnel_health_label.configure(fg=WARN)
+        self.connect_button.configure(text="断开隧道", style="Danger.TButton")
+        self._update_command_preview()
+        self._log(f"连接前自动检查并释放端口 {port} 占用…")
+        threading.Thread(
+            target=self._pre_connect_release_worker,
+            args=(self.generation, self.ssh_path, config),
+            daemon=True,
+        ).start()
+
+    def _pre_connect_release_worker(
+        self, generation: int, ssh: str, config: TunnelConfig
+    ) -> None:
+        port = config.remote_port
+        local_killed = release_local_ssh_port(port, exclude_pid=None)
+        if local_killed:
+            time.sleep(0.6)
+        remote = release_remote_port(
+            ssh,
+            config.host,
+            config.user,
+            config.ssh_port,
+            port,
+            kill_all=False,
+            connect_timeout=5,
+        )
+        self.events.put(
+            (
+                generation,
+                "pre_connect_release",
+                {"config": config, "local_killed": local_killed, "remote": remote},
+            )
+        )
+
+    def _handle_pre_connect_release(self, payload: object) -> None:
+        self.auto_releasing = False
+        self._update_command_preview()
+        if self.stopping or not self.session or not isinstance(payload, dict):
+            return
+        config = payload.get("config")
+        if not isinstance(config, TunnelConfig):
+            return
+        port = config.remote_port
+        local_killed = payload.get("local_killed") or []
+        remote = payload.get("remote")
+        if not isinstance(remote, dict):
+            remote = {}
+
+        if local_killed:
+            pids = ", ".join(str(pid) for pid, _ in local_killed)
+            self._log(f"已清理本机残留 ssh.exe（PID：{pids}）。", "ok")
+
+        remote_killed = remote.get("killed") or []
+        if remote_killed:
+            pids = ", ".join(str(pid) for pid, _ in remote_killed)
+            self._log(f"已清理服务器僵尸 sshd（PID：{pids}）。", "ok")
+
+        if remote.get("error"):
+            self._log(
+                f"连接前远程检查跳过（将直接尝试建立隧道）：{remote['error']}",
+                "warn",
+            )
+            self._start_attempt(config)
+            return
+
+        non_sshd = remote.get("non_sshd") or []
+        if non_sshd:
+            desc = ", ".join(f"{pid} ({cmd})" for pid, cmd in non_sshd[:3])
+            self._log(
+                f"服务器端口 {port} 被非 sshd 进程占用：{desc}；为安全起见未自动结束。",
+                "warn",
+            )
+            self._fallback_or_fail_forward(port, occupied_by_other=True)
+            return
+
         self._start_attempt(config)
 
     def _start_attempt(self, config: TunnelConfig) -> None:
@@ -2275,6 +2362,8 @@ class TunnelDesk:
                     self._ssh_line(str(value))
                 elif kind == "exit":
                     self._process_exited(int(str(value)))
+                elif kind == "pre_connect_release" and not self.stopping:
+                    self._handle_pre_connect_release(value)
                 elif kind == "auto_port_release" and not self.stopping:
                     self._handle_auto_port_release(value)
         self.root.after(80, self._drain_events)
@@ -2991,19 +3080,73 @@ class TunnelDesk:
             self.root.withdraw()
             self._sync_tray()
 
+    def _on_map(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self.quitting:
+            return
+        if self._redraw_timer:
+            try:
+                self.root.after_cancel(self._redraw_timer)
+            except tk.TclError:
+                pass
+        self._redraw_timer = self.root.after(40, self._force_redraw)
+
+    def _force_redraw(self) -> None:
+        self._redraw_timer = None
+        if self.quitting or self.hidden_to_tray:
+            return
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            return
+        if os.name != "nt":
+            return
+        try:
+            user32 = ctypes.WinDLL("user32")
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+            user32.RedrawWindow.argtypes = [
+                wintypes.HWND, wintypes.LPVOID, wintypes.HANDLE, wintypes.UINT
+            ]
+            user32.RedrawWindow.restype = wintypes.BOOL
+            inner = self.root.winfo_id()
+            outer = user32.GetParent(inner)
+            flags = 0x0585  # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME
+            if outer:
+                user32.RedrawWindow(outer, None, None, flags)
+            if inner and inner != outer:
+                user32.RedrawWindow(inner, None, None, flags)
+        except Exception:
+            pass
+
+    def _raise_and_redraw(self) -> None:
+        self._force_redraw()
+        if os.name != "nt" or self.quitting or self.hidden_to_tray:
+            return
+        try:
+            user32 = ctypes.WinDLL("user32")
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            inner = self.root.winfo_id()
+            outer = user32.GetParent(inner)
+            hwnd = outer or inner
+            if hwnd:
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
     def restore_from_tray(self) -> None:
         self.hidden_to_tray = False
         self.root.deiconify()
         try:
-            self.root.state("normal")
+            if self.root.state() != "normal":
+                self.root.state("normal")
         except tk.TclError:
             pass
         self.root.lift()
-        try:
-            self.root.attributes("-topmost", True)
-            self.root.attributes("-topmost", False)
-        except tk.TclError:
-            pass
+        self._force_redraw()
+        self.root.after(60, self._raise_and_redraw)
         self.root.focus_force()
 
     def _handle_tray_action(self, action: str) -> None:
@@ -3130,10 +3273,11 @@ def acquire_single_instance() -> int | None:
             msg = user32.RegisterWindowMessageW(SHOW_WINDOW_MSG_NAME)
             if msg:
                 user32.PostMessageW(0xFFFF, msg, 0, 0)
-            hwnd = user32.FindWindowW(None, "TunnelDesk  ·  SSH 反向隧道")
-            if hwnd:
-                user32.ShowWindow(hwnd, 9)
-                user32.SetForegroundWindow(hwnd)
+            else:
+                hwnd = user32.FindWindowW(None, "TunnelDesk  ·  SSH 反向隧道")
+                if hwnd:
+                    user32.ShowWindow(hwnd, 9)
+                    user32.SetForegroundWindow(hwnd)
         except Exception:
             pass
         return None
