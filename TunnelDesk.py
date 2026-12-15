@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
@@ -29,6 +30,10 @@ COMMON_PROXY_PORTS = (7890, 7897, 7891, 7892, 10808, 10809, 1080)
 BACKUP_PORT_TRIES = 5
 ZOMBIE_RETRY_LIMIT = 5
 AUTO_RELEASE_LIMIT = 2
+PROMO_LINKS: tuple[tuple[str, str, str], ...] = (
+    ("Taomu 海外API中转站", "taomu.xyz", "https://taomu.xyz"),
+    ("Taomu 视频生成网站", "aivideo.taomu.xyz", "https://aivideo.taomu.xyz"),
+)
 
 BG = "#F4F5F7"
 PANEL = "#FFFFFF"
@@ -1380,9 +1385,70 @@ class TunnelDesk:
         self.status_label.pack(side="left")
         tk.Frame(self.root, height=1, bg=LINE).pack(fill="x")
 
+        # ---- Top Sponsor / Announcement Banner ----
+        banner = tk.Frame(self.root, bg="#F8FAFC", padx=self._dp(24), pady=self._dp(7))
+        banner.pack(fill="x")
+        tk.Label(
+            banner,
+            text="赞助 · 推荐",
+            bg="#E2E8F0",
+            fg="#334155",
+            font=(FONT, self._fs(11), "bold"),
+            padx=self._dp(7),
+            pady=self._dp(2),
+            bd=0,
+        ).pack(side="left", padx=(0, self._dp(14)))
+        for idx, (title, display, url) in enumerate(PROMO_LINKS):
+            if idx > 0:
+                tk.Label(
+                    banner,
+                    text="|",
+                    bg="#F8FAFC",
+                    fg="#CBD5E1",
+                    font=(FONT, self._fs(12)),
+                    bd=0,
+                ).pack(side="left", padx=self._dp(14))
+            item = tk.Frame(banner, bg="#F8FAFC", cursor="hand2")
+            item.pack(side="left")
+            title_lbl = tk.Label(
+                item,
+                text=title,
+                bg="#F8FAFC",
+                fg=INK,
+                font=(FONT, self._fs(12)),
+                cursor="hand2",
+                bd=0,
+            )
+            title_lbl.pack(side="left", padx=(0, self._dp(6)))
+            url_lbl = tk.Label(
+                item,
+                text=f"{display} ↗",
+                bg="#F8FAFC",
+                fg="#2563EB",
+                font=(MONO, self._fs(12), "bold"),
+                cursor="hand2",
+                bd=0,
+            )
+            url_lbl.pack(side="left")
+            for w in (item, title_lbl, url_lbl):
+                w.bind("<Button-1>", lambda _e, target=url: self._open_url(target))
+                w.bind(
+                    "<Enter>",
+                    lambda _e, lbl=url_lbl: lbl.configure(
+                        fg="#1D4ED8", font=(MONO, self._fs(12), "bold", "underline")
+                    ),
+                )
+                w.bind(
+                    "<Leave>",
+                    lambda _e, lbl=url_lbl: lbl.configure(
+                        fg="#2563EB", font=(MONO, self._fs(12), "bold")
+                    ),
+                )
+        tk.Frame(self.root, height=1, bg=LINE).pack(fill="x")
+
         # ---- Main body ----
         body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=self._dp(18), pady=self._dp(16))
+        body.pack(fill="both", expand=True, padx=self._dp(18), pady=(self._dp(12), self._dp(14)))
         body.columnconfigure(0, weight=53, uniform="sides")
         body.columnconfigure(1, weight=47, uniform="sides")
         body.rowconfigure(1, weight=1)
@@ -1634,6 +1700,12 @@ class TunnelDesk:
         scrollbar.pack(side="right", fill="y")
         self.log_box.pack(side="left", fill="both", expand=True)
         self._log("就绪。支持直接选 ~/.ssh/config 别名；建立隧道后再复制服务器命令即可。")
+
+    def _open_url(self, url: str) -> None:
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            self._log(f"无法打开链接 {url}：{exc}", "warn")
 
     # ---- Profiles & Settings ----
 

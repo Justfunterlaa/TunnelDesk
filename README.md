@@ -8,6 +8,11 @@ Windows SSH 反向隧道桌面工具 —— 让远程 Linux 服务器通过本�
 
 前往 [Releases 最新版本](https://github.com/Justfunterlaa/TunnelDesk/releases/latest) 下载 `TunnelDesk.exe`，双击即可启动。Windows 需安装 OpenSSH 客户端，无需另外安装 Python。
 
+## 赞助推荐
+
+- **Taomu 海外API中转站**：[taomu.xyz](https://taomu.xyz)
+- **Taomu 视频生成网站**：[aivideo.taomu.xyz](https://aivideo.taomu.xyz)
+
 ---
 
 ## 快速使用（让服务器通过本地 Clash 上网）
